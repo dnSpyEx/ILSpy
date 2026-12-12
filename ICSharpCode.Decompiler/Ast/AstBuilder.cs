@@ -554,6 +554,11 @@ namespace ICSharpCode.Decompiler.Ast {
 					var m = typeDef.Methods[i];
 					if (m.Name == "Invoke") {
 						dd.ReturnType = ConvertType(m.ReturnType, stringBuilder, m.Parameters.ReturnParameter.ParamDef);
+
+						if (DnlibExtensions.HasIsReadOnlyAttribute(m.Parameters.ReturnParameter.ParamDef) &&
+							dd.ReturnType is ComposedType ct && ct.HasRefSpecifier)
+							ct.HasReadOnlySpecifier = true;
+
 						dd.Parameters.AddRange(MakeParameters(Context.MetadataTextColorProvider, m, context.Settings, stringBuilder));
 						ConvertAttributes(dd, m.Parameters.ReturnParameter);
 						AddComment(dd, m, "Invoke");
@@ -1049,7 +1054,7 @@ namespace ICSharpCode.Decompiler.Ast {
 		}
 		static readonly UTF8String isVolatileString = new UTF8String("IsVolatile");
 
-		Modifiers ConvertModifiers(MethodDef methodDef, bool canBeReadOnlyMember)
+		Modifiers ConvertModifiers(MethodDef methodDef)
 		{
 			if (methodDef == null)
 				return Modifiers.None;
@@ -1089,16 +1094,15 @@ namespace ICSharpCode.Decompiler.Ast {
 			}
 			if (!methodDef.HasBody && !methodDef.IsAbstract)
 				modifiers |= Modifiers.Extern;
-			if (canBeReadOnlyMember && IsReadonlyMember(methodDef))
-				modifiers |= Modifiers.ReadonlyMember;
+			if (NeedsReadOnlyModifier(methodDef))
+				modifiers |= Modifiers.Readonly;
 
 			return modifiers;
 		}
 
-		bool IsReadonlyMember(MethodDef methodDef)
-		{
-			return methodDef != null && !methodDef.IsStatic && DnlibExtensions.HasIsReadOnlyAttribute(methodDef);
-		}
+		static bool NeedsReadOnlyModifier(MethodDef methodDef) => IsReadonlyMember(methodDef) && !IsReadonlyMember(methodDef.DeclaringType);
+
+		static bool IsReadonlyMember(IMemberDef member) => member != null && DnlibExtensions.HasIsReadOnlyAttribute(member);
 
 		// mcs doesn't set IsNewSlot if it doesn't override anything so verify that
 		// it's a method override.
@@ -1307,17 +1311,15 @@ namespace ICSharpCode.Decompiler.Ast {
 				if (IsExplicitInterfaceImplementation(methodDef)) {
 					var methDecl = methodDef.Overrides.First().MethodDeclaration;
 					astMethod.PrivateImplementationType = ConvertType(methDecl == null ? null : methDecl.DeclaringType, stringBuilder);
-					if (IsReadonlyMember(methodDef))
-						astMethod.Modifiers |= Modifiers.ReadonlyMember;
 				} else {
-					astMethod.Modifiers = ConvertModifiers(methodDef, true);
+					astMethod.Modifiers = ConvertModifiers(methodDef);
 					if (methodDef.IsVirtual == methodDef.IsNewSlot)
 						SetNewModifier(astMethod);
 				}
 				createMethodBody = true;
 			} else if (methodDef.IsStatic) {
 				// decompile static method in interface
-				astMethod.Modifiers = ConvertModifiers(methodDef, true);
+				astMethod.Modifiers = ConvertModifiers(methodDef);
 				createMethodBody = true;
 			} else {
 				createMethodBody = true;
@@ -1357,8 +1359,11 @@ namespace ICSharpCode.Decompiler.Ast {
 				AddComment(op, methodDef);
 				return op;
 			}
-			if (DnlibExtensions.HasIsReadOnlyAttribute(methodDef.Parameters.ReturnParameter.ParamDef))
-				astMethod.Modifiers |= Modifiers.Readonly;
+
+			if (DnlibExtensions.HasIsReadOnlyAttribute(methodDef.Parameters.ReturnParameter.ParamDef) &&
+				astMethod.ReturnType is ComposedType ct && ct.HasRefSpecifier)
+				ct.HasReadOnlySpecifier = true;
+
 			AddComment(returnValue, methodDef);
 
 			if (methodDef.IsOther)
@@ -1422,7 +1427,7 @@ namespace ICSharpCode.Decompiler.Ast {
 		{
 			ConstructorDeclaration astMethod = new ConstructorDeclaration();
 			astMethod.AddAnnotation(methodDef);
-			astMethod.Modifiers = ConvertModifiers(methodDef, false);
+			astMethod.Modifiers = ConvertModifiers(methodDef);
 			if (methodDef.IsStatic) {
 				// don't show visibility for static ctors
 				astMethod.Modifiers &= ~Modifiers.VisibilityMask;
@@ -1465,14 +1470,15 @@ namespace ICSharpCode.Decompiler.Ast {
 				if (lastDot >= 0)
 					name = name.Substring(lastDot + 1);
 			} else if (!propDef.DeclaringType.IsInterface) {
-				getterModifiers = ConvertModifiers(propDef.GetMethod, true);
-				setterModifiers = ConvertModifiers(propDef.SetMethod, true);
-				astProp.Modifiers = FixUpVisibility(getterModifiers | setterModifiers);
+				// Without readonly, we will add it later.
+				getterModifiers = ConvertModifiers(propDef.GetMethod);
+				setterModifiers = ConvertModifiers(propDef.SetMethod);
+				astProp.Modifiers = FixUpVisibility((getterModifiers & ~Modifiers.Readonly) | (setterModifiers & ~Modifiers.Readonly)) ;
 				try {
 					if (accessor != null && accessor.IsVirtual && !accessor.IsNewSlot && (propDef.GetMethod == null || propDef.SetMethod == null)) {
 						foreach (var basePropDef in TypesHierarchyHelpers.FindBaseProperties(propDef)) {
 							if (basePropDef.GetMethod != null && basePropDef.SetMethod != null) {
-								var propVisibilityModifiers = ConvertModifiers(basePropDef.GetMethod, true) | ConvertModifiers(basePropDef.SetMethod, true);
+								var propVisibilityModifiers = (ConvertModifiers(basePropDef.GetMethod) & ~Modifiers.Readonly) | (ConvertModifiers(basePropDef.SetMethod) & ~Modifiers.Readonly);
 								astProp.Modifiers = FixUpVisibility((astProp.Modifiers & ~Modifiers.VisibilityMask) | (propVisibilityModifiers & Modifiers.VisibilityMask));
 								break;
 							} else {
@@ -1489,42 +1495,46 @@ namespace ICSharpCode.Decompiler.Ast {
 			astProp.NameToken = Identifier.Create(name).WithAnnotation(propDef);
 			astProp.ReturnType = ConvertType(propDef.PropertySig.GetRetType(), stringBuilder, propDef);
 
+			if (IsReadonlyMember(propDef) && astProp.ReturnType is ComposedType ct && ct.HasRefSpecifier)
+				ct.HasReadOnlySpecifier = true;
+
+			Accessor getter = null;
+			Accessor setter = null;
 			if (propDef.GetMethod != null) {
-				astProp.Getter = new Accessor();
+				astProp.Getter = getter = new Accessor();
 				AddMethodBody(astProp.Getter, out _, propDef.GetMethod, null, false, MethodKind.Property);
 				astProp.Getter.AddAnnotation(propDef.GetMethod);
-				astProp.Getter.Modifiers = getterModifiers & Modifiers.ReadonlyMember;
+				astProp.Getter.Modifiers = getterModifiers & Modifiers.Readonly;
 
 				if ((getterModifiers & Modifiers.VisibilityMask) != (astProp.Modifiers & Modifiers.VisibilityMask))
-					astProp.Getter.Modifiers = getterModifiers & (Modifiers.VisibilityMask | Modifiers.ReadonlyMember);
+					astProp.Getter.Modifiers = getterModifiers & (Modifiers.VisibilityMask);
 			}
 			if (propDef.SetMethod != null) {
-				astProp.Setter = new Accessor();
+				astProp.Setter = setter = new Accessor();
 				AddMethodBody(astProp.Setter, out _, propDef.SetMethod, null, true, MethodKind.Property);
 				astProp.Setter.AddAnnotation(propDef.SetMethod);
-				astProp.Setter.Modifiers = setterModifiers & Modifiers.ReadonlyMember;
+				astProp.Setter.Modifiers = setterModifiers & Modifiers.Readonly;
 				Parameter lastParam = propDef.SetMethod.Parameters.SkipNonNormal().LastOrDefault();
 				if (lastParam != null) {
 					ConvertCustomAttributes(Context.MetadataTextColorProvider, astProp.Setter, lastParam.ParamDef, context.Settings, stringBuilder, "param");
 				}
 
 				if ((setterModifiers & Modifiers.VisibilityMask) != (astProp.Modifiers & Modifiers.VisibilityMask))
-					astProp.Setter.Modifiers = setterModifiers & (Modifiers.VisibilityMask | Modifiers.ReadonlyMember);
+					astProp.Setter.Modifiers = setterModifiers & (Modifiers.VisibilityMask);
 			}
-			astProp.Modifiers &= ~Modifiers.ReadonlyMember;
-			if (astProp.Setter.IsNull && !astProp.Getter.IsNull && (astProp.Getter.Modifiers & Modifiers.ReadonlyMember) != 0) {
-				astProp.Getter.Modifiers &= ~Modifiers.ReadonlyMember;
-				astProp.Modifiers |= Modifiers.ReadonlyMember;
+
+			if (getter is not null) {
+				if (getter.HasModifier(Modifiers.Readonly) && setter is null) {
+					getter.Modifiers &= ~Modifiers.Readonly;
+					astProp.Modifiers |= Modifiers.Readonly;
+				}
+				else if (getter.HasModifier(Modifiers.Readonly) && setter!.HasModifier(Modifiers.Readonly)) {
+					getter.Modifiers &= ~Modifiers.Readonly;
+					setter.Modifiers &= ~Modifiers.Readonly;
+					astProp.Modifiers |= Modifiers.Readonly;
+				}
 			}
-			else if (!astProp.Setter.IsNull && astProp.Getter.IsNull && (astProp.Setter.Modifiers & Modifiers.ReadonlyMember) != 0) {
-				astProp.Setter.Modifiers &= ~Modifiers.ReadonlyMember;
-				astProp.Modifiers |= Modifiers.ReadonlyMember;
-			}
-			else if (!astProp.Setter.IsNull && !astProp.Getter.IsNull && (astProp.Getter.Modifiers & Modifiers.ReadonlyMember) != 0 && (astProp.Setter.Modifiers & Modifiers.ReadonlyMember) != 0) {
-				astProp.Getter.Modifiers &= ~Modifiers.ReadonlyMember;
-				astProp.Setter.Modifiers &= ~Modifiers.ReadonlyMember;
-				astProp.Modifiers |= Modifiers.ReadonlyMember;
-			}
+
 			ConvertCustomAttributes(Context.MetadataTextColorProvider, astProp, propDef, context.Settings, stringBuilder);
 
 			EntityDeclaration member = astProp;
@@ -1533,8 +1543,6 @@ namespace ICSharpCode.Decompiler.Ast {
 			if(accessor != null && !accessor.HasOverrides && accessor.DeclaringType != null && !accessor.DeclaringType.IsInterface)
 				if (accessor.IsVirtual == accessor.IsNewSlot)
 					SetNewModifier(member);
-			if (accessor is not null && DnlibExtensions.HasIsReadOnlyAttribute(accessor.Parameters.ReturnParameter.ParamDef))
-				astProp.Modifiers |= Modifiers.Readonly;
 			if (propDef.SetMethod != null)
 				AddComment(astProp, propDef.SetMethod, "set");
 			if (propDef.GetMethod != null)
@@ -1573,7 +1581,7 @@ namespace ICSharpCode.Decompiler.Ast {
 				astEvent.Variables.Add(new VariableInitializer(eventDef, name));
 				astEvent.ReturnType = ConvertType(eventDef.EventType, stringBuilder, eventDef);
 				if (!eventDef.DeclaringType.IsInterface)
-					astEvent.Modifiers = ConvertModifiers(eventDef.AddMethod, true);
+					astEvent.Modifiers = ConvertModifiers(eventDef.AddMethod);
 				if (eventDef.RemoveMethod != null)
 					AddComment(astEvent, eventDef.RemoveMethod, "remove");
 				if (eventDef.AddMethod != null)
@@ -1594,7 +1602,7 @@ namespace ICSharpCode.Decompiler.Ast {
 				astEvent.NameToken = Identifier.Create(name).WithAnnotation(eventDef);
 				astEvent.ReturnType = ConvertType(eventDef.EventType, stringBuilder, eventDef);
 				if (eventDef.AddMethod == null || !IsExplicitInterfaceImplementation(eventDef.AddMethod))
-					astEvent.Modifiers = ConvertModifiers(eventDef.AddMethod, true);
+					astEvent.Modifiers = ConvertModifiers(eventDef.AddMethod);
 				else {
 					var methDecl = eventDef.AddMethod.Overrides.First().MethodDeclaration;
 					astEvent.PrivateImplementationType = ConvertType(methDecl == null ? null : methDecl.DeclaringType, stringBuilder);

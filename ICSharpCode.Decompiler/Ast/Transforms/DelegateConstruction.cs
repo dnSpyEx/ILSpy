@@ -74,6 +74,7 @@ namespace ICSharpCode.Decompiler.Ast.Transforms {
 		{
 			this.context = context;
 			currentlyUsedVariableNames.Clear();
+			currentlyUsedParameterNames.Clear();
 			autoPropertyProvider.Reset();
 		}
 
@@ -338,70 +339,65 @@ namespace ICSharpCode.Decompiler.Ast.Transforms {
 		}
 
 		#region Track current variables
+		NameScope EnterNameScope(IEnumerable<string> parameterNames) {
+			var scope = new NameScope(this);
+			foreach (string name in parameterNames) {
+				currentlyUsedParameterNames.Add(name);
+				currentlyUsedVariableNames.Add(name);
+			}
+			return scope;
+		}
+
+		readonly struct NameScope : IDisposable {
+			readonly DelegateConstruction owner;
+			readonly int variableCount;
+			readonly int parameterCount;
+
+			public NameScope(DelegateConstruction owner) {
+				this.owner = owner;
+				variableCount = owner.currentlyUsedVariableNames.Count;
+				parameterCount = owner.currentlyUsedParameterNames.Count;
+			}
+
+			public void Dispose() {
+				owner.currentlyUsedVariableNames.RemoveRange(variableCount, owner.currentlyUsedVariableNames.Count - variableCount);
+				owner.currentlyUsedParameterNames.RemoveRange(parameterCount, owner.currentlyUsedParameterNames.Count - parameterCount);
+			}
+		}
+
 		public override object VisitMethodDeclaration(MethodDeclaration methodDeclaration, object data)
 		{
 			Debug.Assert(currentlyUsedVariableNames.Count == 0);
-			try {
-				currentlyUsedVariableNames.AddRange(methodDeclaration.Parameters.Select(p => p.Name));
-				currentlyUsedParameterNames.AddRange(methodDeclaration.Parameters.Select(p => p.Name));
+			using (EnterNameScope(methodDeclaration.Parameters.Select(p => p.Name)))
 				return base.VisitMethodDeclaration(methodDeclaration, data);
-			} finally {
-				currentlyUsedVariableNames.Clear();
-				currentlyUsedParameterNames.Clear();
-			}
 		}
 
 		public override object VisitOperatorDeclaration(OperatorDeclaration operatorDeclaration, object data)
 		{
 			Debug.Assert(currentlyUsedVariableNames.Count == 0);
-			try {
-				currentlyUsedVariableNames.AddRange(operatorDeclaration.Parameters.Select(p => p.Name));
-				currentlyUsedParameterNames.AddRange(operatorDeclaration.Parameters.Select(p => p.Name));
+			using (EnterNameScope(operatorDeclaration.Parameters.Select(p => p.Name)))
 				return base.VisitOperatorDeclaration(operatorDeclaration, data);
-			} finally {
-				currentlyUsedVariableNames.Clear();
-				currentlyUsedParameterNames.Clear();
-			}
 		}
 
 		public override object VisitConstructorDeclaration(ConstructorDeclaration constructorDeclaration, object data)
 		{
 			Debug.Assert(currentlyUsedVariableNames.Count == 0);
-			try {
-				currentlyUsedVariableNames.AddRange(constructorDeclaration.Parameters.Select(p => p.Name));
-				currentlyUsedParameterNames.AddRange(constructorDeclaration.Parameters.Select(p => p.Name));
+			using (EnterNameScope(constructorDeclaration.Parameters.Select(p => p.Name)))
 				return base.VisitConstructorDeclaration(constructorDeclaration, data);
-			} finally {
-				currentlyUsedVariableNames.Clear();
-				currentlyUsedParameterNames.Clear();
-			}
 		}
 
 		public override object VisitIndexerDeclaration(IndexerDeclaration indexerDeclaration, object data)
 		{
 			Debug.Assert(currentlyUsedVariableNames.Count == 0);
-			try {
-				currentlyUsedVariableNames.AddRange(indexerDeclaration.Parameters.Select(p => p.Name));
-				currentlyUsedParameterNames.AddRange(indexerDeclaration.Parameters.Select(p => p.Name));
+			using (EnterNameScope(indexerDeclaration.Parameters.Select(p => p.Name)))
 				return base.VisitIndexerDeclaration(indexerDeclaration, data);
-			} finally {
-				currentlyUsedVariableNames.Clear();
-				currentlyUsedParameterNames.Clear();
-			}
 		}
 
 		public override object VisitAccessor(Accessor accessor, object data)
 		{
-			Debug.Assert(currentlyUsedVariableNames.Count == 0);
-			try {
-				if (accessor.Role != PropertyDeclaration.GetterRole) {
-					currentlyUsedParameterNames.Add("value");
-					currentlyUsedVariableNames.Add("value");
-				}
+			var parameters = accessor.Role == PropertyDeclaration.GetterRole ? Array.Empty<string>() : ["value"];
+			using (EnterNameScope(parameters))
 				return base.VisitAccessor(accessor, data);
-			} finally {
-				currentlyUsedVariableNames.Clear();
-			}
 		}
 
 		public override object VisitVariableDeclarationStatement(VariableDeclarationStatement variableDeclarationStatement, object data)
@@ -416,6 +412,12 @@ namespace ICSharpCode.Decompiler.Ast.Transforms {
 			foreach (VariableInitializer v in fixedStatement.Variables)
 				currentlyUsedVariableNames.Add(v.Name);
 			return base.VisitFixedStatement(fixedStatement, data);
+		}
+
+		public override object VisitCatchClause(CatchClause catchClause, object data) {
+			if (!string.IsNullOrEmpty(catchClause.VariableName))
+				currentlyUsedVariableNames.Add(catchClause.VariableName);
+			return base.VisitCatchClause(catchClause, data);
 		}
 		#endregion
 
@@ -544,11 +546,15 @@ namespace ICSharpCode.Decompiler.Ast.Transforms {
 						continue; // skip static fields
 					if (dict.ContainsKey(field)) // skip field if it already was handled as parameter
 						continue;
-					string capturedVariableName = field.Name;
-					if (capturedVariableName.StartsWith("$VB$Local_", StringComparison.Ordinal) &&
-						capturedVariableName.Length > 10)
-						capturedVariableName = capturedVariableName.Substring(10);
-					EnsureVariableNameIsAvailable(blockStatement, capturedVariableName);
+					string capturedVariableName = GetCapturedVariableName(field);
+					if (currentlyUsedParameterNames.Contains(capturedVariableName)) {
+						NameVariables nv = CreateNameVariables(blockStatement);
+						foreach (FieldDef f in type.Fields)
+							nv.AddExistingName(GetCapturedVariableName(f));
+						capturedVariableName = nv.GetAlternativeName(capturedVariableName);
+					} else {
+						EnsureVariableNameIsAvailable(blockStatement, capturedVariableName);
+					}
 					currentlyUsedVariableNames.Add(capturedVariableName);
 					ILVariable ilVar =
 						new ILVariable(capturedVariableName) { GeneratedByDecompiler = true, Type = field.FieldType, };
@@ -597,14 +603,15 @@ namespace ICSharpCode.Decompiler.Ast.Transforms {
 			return null;
 		}
 
-		void EnsureVariableNameIsAvailable(AstNode currentNode, string name)
+		static string GetCapturedVariableName(FieldDef field) {
+			string name = field.Name;
+			if (name.StartsWith("$VB$Local_", StringComparison.Ordinal) && name.Length > 10)
+				return name.Substring(10);
+			return name;
+		}
+
+		NameVariables CreateNameVariables(AstNode currentNode)
 		{
-			int pos = currentlyUsedVariableNames.IndexOf(name);
-			if (pos < 0 || currentlyUsedParameterNames.Contains(name)) {
-				// name is still available
-				return;
-			}
-			// Naming conflict. Let's rename the existing variable so that the field keeps the name from metadata.
 			NameVariables nv = new NameVariables(stringBuilder);
 			// Add currently used variable and parameter names
 			for (int i = 0; i < currentlyUsedVariableNames.Count; i++)
@@ -612,9 +619,22 @@ namespace ICSharpCode.Decompiler.Ast.Transforms {
 			// variables declared in child nodes of this block
 			foreach (VariableInitializer vi in currentNode.Descendants.OfType<VariableInitializer>())
 				nv.AddExistingName(vi.Name);
+			foreach (CatchClause cc in currentNode.Descendants.OfType<CatchClause>())
+				nv.AddExistingName(cc.VariableName);
 			// parameters in child lambdas
 			foreach (ParameterDeclaration pd in currentNode.Descendants.OfType<ParameterDeclaration>())
 				nv.AddExistingName(pd.Name);
+			return nv;
+		}
+
+		void EnsureVariableNameIsAvailable(AstNode currentNode, string name) {
+			int pos = currentlyUsedVariableNames.IndexOf(name);
+			if (pos < 0 || currentlyUsedParameterNames.Contains(name)) {
+				// name is still available
+				return;
+			}
+			// Naming conflict. Let's rename the existing variable so that the field keeps the name from metadata.
+			NameVariables nv = CreateNameVariables(currentNode);
 
 			string newName = nv.GetAlternativeName(name);
 			currentlyUsedVariableNames[pos] = newName;
@@ -640,6 +660,17 @@ namespace ICSharpCode.Decompiler.Ast.Transforms {
 					id.AddAnnotationsFrom(vi.NameToken);
 					vi.NameToken = id;
 					ILVariable v = vi.Annotation<ILVariable>();
+					if (v != null)
+						v.Name = newName;
+				}
+			}
+			// rename catch variables
+			foreach (CatchClause cc in topMostBlock.Descendants.OfType<CatchClause>()) {
+				if (cc.VariableName == name) {
+					var id = Identifier.Create(newName);
+					id.AddAnnotationsFrom(cc.VariableNameToken);
+					cc.VariableNameToken = id;
+					ILVariable v = cc.Annotation<ILVariable>();
 					if (v != null)
 						v.Name = newName;
 				}

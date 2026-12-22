@@ -1731,7 +1731,7 @@ namespace ICSharpCode.Decompiler.Ast {
 					if (method.DeclaringType.IsValueType && !method.DeclaringType.IsEnum) {
 						for (int i = 0; i < method.DeclaringType.Fields.Count; i++) {
 							var field = method.DeclaringType.Fields[i];
-							if (field.IsStatic)
+							if (field.IsStatic || field.IsCompilerGenerated())
 								continue;
 							var defVal = new DefaultValueExpression(ConvertType(field.FieldType, stringBuilder, field));
 							var stmt = new ExpressionStatement(new AssignmentExpression(new MemberReferenceExpression(new ThisReferenceExpression(), field.Name), defVal));

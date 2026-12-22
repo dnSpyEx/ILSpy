@@ -503,7 +503,7 @@ namespace ICSharpCode.Decompiler.Ast.Transforms {
 						} else if (right is IdentifierExpression) {
 							// handle parameters only if the whole method contains no other occurrence except for 'right'
 							ILVariable v = right.Annotation<ILVariable>();
-							isParameter = v.IsParameter && parameterOccurrances.Count(c => c == v) == 1;
+							isParameter = v is not null && v.IsParameter && parameterOccurrances.Count(c => c == v) == 1;
 							if (!isParameter && IsPotentialClosure(context, v.Type.ToTypeDefOrRef().ResolveWithinSameModule())) {
 								// parent display class within the same method
 								// (closure2.localsX = closure1;)
@@ -515,7 +515,7 @@ namespace ICSharpCode.Decompiler.Ast.Transforms {
 							MemberReferenceExpression mre = m.Get<MemberReferenceExpression>("right").Single();
 							do {
 								// descend into the targets of the mre as long as the field types are closures
-								FieldDef fieldDef2 = mre.Annotation<FieldDef>().ResolveFieldWithinSameModule();
+								FieldDef fieldDef2 = mre.Annotation<IField>().ResolveFieldWithinSameModule();
 								if (fieldDef2 == null || !IsPotentialClosure(context, fieldDef2.FieldType.ToTypeDefOrRef().ResolveWithinSameModule())) {
 									break;
 								}
